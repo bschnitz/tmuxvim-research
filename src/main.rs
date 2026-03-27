@@ -193,6 +193,15 @@ fn main() -> Result<()> {
     let in_tmux_mode = args.iter().any(|a| a == "--in-tmux");
 
     let mut app = App::new();
+
+    // Falls wir bereits in tmux sind (durch das Flag --in-tmux), starten wir sofort nvim.
+    // Das vermeidet das zweimalige Drücken von 'n'.
+    if in_tmux_mode {
+        if let Err(e) = launch_tmux(&mut app) {
+            app.error = Some(e.to_string());
+        }
+    }
+
     if let Err(e) = run_tui(&mut app) {
         eprintln!("Fehler: {}", e);
         std::process::exit(1);
