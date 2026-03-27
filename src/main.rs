@@ -6,8 +6,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 use std::env;
 use std::fs;
-use std::io::{self, stdout, Stdout};
-use std::path::PathBuf;
+use std::io::{stdout, Stdout};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::NamedTempFile;
@@ -31,79 +30,91 @@ impl App {
     }
 }
 
-/// Startet tmux je nach Umgebung:
-/// - Falls bereits in tmux: erzeugt eine temporäre Datei, öffnet sie in nvim mit automatischem Speichern
-///   und teilt das Fenster horizontal (nvim rechts).
-/// - Falls nicht in tmux: startet eine neue tmux-Sitzung mit einem Fenster (links diese App mit --in-tmux).
-/// Gibt `Ok(true)` zurück, wenn die ursprüngliche App beendet werden soll (nur bei neuer Sitzung).
-fn launch_tmux(app: &mut App) -> Result<bool> {
+/// Startet nvim in einem geteilten tmux-Fenster
+/// (nur aufrufbar, wenn bereits in tmux)
+fn start_nvim_in_split(app: &mut App) -> Result<()> {
     // Prüfen, ob tmux verfügbar ist
     if Command::new("tmux").arg("--version").output().is_err() {
         anyhow::bail!("tmux ist nicht installiert oder nicht im PATH.");
     }
 
-    // Falls TMUX gesetzt ist, sind wir bereits in einer tmux-Sitzung
-    if env::var("TMUX").is_ok() {
-        // Temporäre Datei erstellen
-        let temp_file = NamedTempFile::new().context("Kann temporäre Datei nicht erstellen")?;
-        let temp_path = temp_file.path().to_path_buf();
-        app.temp_file = Some(temp_file);
-
-        // nvim-Kommando mit automatischem Speichern bei jeder Änderung
-        let nvim_cmd = format!(
-            "nvim --cmd \"set updatetime=100\" --cmd \"autocmd TextChanged,TextChangedI * write\" \"{}\"",
-            temp_path.display()
-        );
-
-        // Fenster horizontal teilen und nvim starten
-        let status = Command::new("tmux")
-            .args(["split-window", "-h", "-p", "50", &nvim_cmd])
-            .status()
-            .context("Fehler beim Ausführen von 'tmux split-window'")?;
-
-        if !status.success() {
-            anyhow::bail!("tmux split-window fehlgeschlagen (Code: {:?})", status.code());
-        }
-
-        // App läuft weiter (nicht beenden)
-        Ok(false)
-    } else {
-        // Neue tmux-Sitzung mit unserer App (--in-tmux) im linken Bereich
-        let exe_path = env::current_exe().context("Kann Pfad zur ausführbaren Datei nicht ermitteln")?;
-        let exe_str = exe_path.to_str().context("Ungültiger Pfad zur ausführbaren Datei")?;
-
-        let mut args: Vec<String> = env::args().skip(1).collect();
-        args.retain(|a| a != "--in-tmux"); // Rekursion vermeiden
-
-        let command_str = if args.is_empty() {
-            format!("{} --in-tmux", exe_str)
-        } else {
-            format!("{} {} --in-tmux", exe_str, args.join(" "))
-        };
-
-        // Sitzung mit nur einem Fenster (unsere App) starten
-        let status = Command::new("tmux")
-            .args(["new-session", "-d", "-s", "ratatui-nvim", "-n", "main", &command_str])
-            .status()
-            .context("Fehler beim Starten der neuen tmux-Sitzung")?;
-
-        if !status.success() {
-            anyhow::bail!("tmux new-session fehlgeschlagen (Code: {:?})", status.code());
-        }
-
-        // Zur Sitzung wechseln
-        let status = Command::new("tmux")
-            .args(["attach-session", "-t", "ratatui-nvim"])
-            .status()
-            .context("Fehler beim Wechseln zur tmux-Sitzung")?;
-
-        if !status.success() {
-            anyhow::bail!("tmux attach-session fehlgeschlagen (Code: {:?})", status.code());
-        }
-
-        // Ursprüngliche App beenden
-        Ok(true)
+    // Prüfen, ob wir in tmux sind
+    if env::var("TMUX").is_err() {
+        anyhow::bail!("Diese Funktion kann nur innerhalb von tmux aufgerufen werden.");
     }
+
+    // Temporäre Datei erstellen
+    let temp_file = NamedTempFile::new().context("Kann temporäre Datei nicht erstellen")?;
+    let temp_path = temp_file.path().to_path_buf();
+    app.temp_file = Some(temp_file);
+
+    // nvim-Kommando mit automatischem Speichern bei jeder Änderung
+    let nvim_cmd = format!(
+        "nvim --cmd \"set updatetime=100\" --cmd \"autocmd TextChanged,TextChangedI * write\" \"{}\"",
+        temp_path.display()
+    );
+
+    // Fenster horizontal teilen und nvim starten
+    let status = Command::new("tmux")
+        .args(["split-window", "-h", "-p", "50", &nvim_cmd])
+        .status()
+        .context("Fehler beim Ausführen von 'tmux split-window'")?;
+
+    if !status.success() {
+        anyhow::bail!("tmux split-window fehlgeschlagen (Code: {:?})", status.code());
+    }
+
+    Ok(())
+}
+
+/// Startet eine neue tmux-Sitzung mit der App (ohne Editor)
+fn start_new_tmux_session() -> Result<()> {
+    // Prüfen, ob tmux verfügbar ist
+    if Command::new("tmux").arg("--version").output().is_err() {
+        anyhow::bail!("tmux ist nicht installiert oder nicht im PATH.");
+    }
+
+    let exe_path = env::current_exe().context("Kann Pfad zur ausführbaren Datei nicht ermitteln")?;
+    let exe_str = exe_path.to_str().context("Ungültiger Pfad zur ausführbaren Datei")?;
+
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    args.retain(|a| a != "--in-tmux"); // Rekursion vermeiden
+
+    let command_str = if args.is_empty() {
+        format!("{}", exe_str)  // Kein --in-tmux Flag mehr!
+    } else {
+        format!("{} {}", exe_str, args.join(" "))
+    };
+
+    // Eindeutigen Sitzungsnamen generieren (mit Zeitstempel, um Konflikte zu vermeiden)
+    use std::time::SystemTime;
+    let timestamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let session_name = format!("ratatui-nvim-{}", timestamp);
+
+    // Sitzung mit nur einem Fenster (unsere App) starten
+    let status = Command::new("tmux")
+        .args(["new-session", "-d", "-s", &session_name, "-n", "main", &command_str])
+        .status()
+        .context("Fehler beim Starten der neuen tmux-Sitzung")?;
+
+    if !status.success() {
+        anyhow::bail!("tmux new-session fehlgeschlagen (Code: {:?})", status.code());
+    }
+
+    // Zur Sitzung wechseln
+    let status = Command::new("tmux")
+        .args(["attach-session", "-t", &session_name])
+        .status()
+        .context("Fehler beim Wechseln zur tmux-Sitzung")?;
+
+    if !status.success() {
+        anyhow::bail!("tmux attach-session fehlgeschlagen (Code: {:?})", status.code());
+    }
+
+    Ok(())
 }
 
 /// Zeichnet die Benutzeroberfläche
@@ -163,11 +174,9 @@ fn run_tui(app: &mut App) -> Result<()> {
                         KeyCode::Char('n') => {
                             // Nur starten, wenn noch keine temporäre Datei existiert
                             if app.temp_file.is_none() && app.error.is_none() {
-                                match launch_tmux(app) {
-                                    Ok(exit) => {
-                                        if exit {
-                                            app.running = false;
-                                        }
+                                match start_nvim_in_split(app) {
+                                    Ok(()) => {
+                                        // nvim erfolgreich gestartet
                                     }
                                     Err(e) => {
                                         app.error = Some(e.to_string());
@@ -194,13 +203,24 @@ fn main() -> Result<()> {
 
     let mut app = App::new();
 
-    // Falls wir bereits in tmux sind (durch das Flag --in-tmux), starten wir sofort nvim.
-    // Das vermeidet das zweimalige Drücken von 'n'.
-    if in_tmux_mode {
-        if let Err(e) = launch_tmux(&mut app) {
-            app.error = Some(e.to_string());
+    // Automatisch in tmux starten, falls noch nicht in tmux
+    // Das Flag --in-tmux wird hier NICHT gesetzt, damit die neue Instanz
+    // normal die TUI anzeigt und auf 'n' wartet
+    if env::var("TMUX").is_err() && !in_tmux_mode {
+        match start_new_tmux_session() {
+            Ok(()) => {
+                // Neue tmux-Sitzung wurde gestartet, diese Instanz beenden
+                return Ok(());
+            }
+            Err(e) => {
+                app.error = Some(e.to_string());
+                // Bei Fehler trotzdem TUI starten (Fallback)
+            }
         }
     }
+
+    // --in-tmux Flag wird ignoriert - wir starten immer die TUI
+    // (es sei denn, es gab einen Fehler beim automatischen Start)
 
     if let Err(e) = run_tui(&mut app) {
         eprintln!("Fehler: {}", e);
