@@ -1,39 +1,50 @@
-// main.rs
-mod split_editor; // deklariert das Modul (die Datei liegt unter src/split_editor/mod.rs)
+mod split_editor;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
-use split_editor::tmux::{EditorState, ensure_tmux};
+use split_editor::{EditorState, Multiplexer, MultiplexerType};
 use std::io::stdout;
 use std::time::Duration;
 
-/// Zustand der Anwendung
+const MULTIPLEXER: MultiplexerType = MultiplexerType::Byobu; // Hier kannst du umschalten
+
 struct App {
     running: bool,
     error: Option<String>,
-    editor: Option<EditorState>, // Editor-Zustand, wenn gestartet
+    editor: Option<EditorState>,
+    multiplexer: Option<Box<dyn Multiplexer>>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(multiplexer: Option<Box<dyn Multiplexer>>) -> Self {
         Self {
             running: true,
             error: None,
             editor: None,
+            multiplexer,
         }
+    }
+
+    fn ensure_session(&mut self) -> Result<bool> {
+        if let Some(mux) = &self.multiplexer {
+            let exe_path = std::env::current_exe()?;
+            let exe_str = exe_path.to_str().context("Ungültiger Pfad")?;
+            let mut full_args = vec![exe_str.to_string()];
+            full_args.extend(std::env::args().skip(1));
+            return mux.ensure_session(&full_args);
+        }
+        Ok(false)
     }
 }
 
-/// Zeichnet die Benutzeroberfläche
 fn draw(app: &App, frame: &mut Frame) {
     let text = if let Some(ref err) = app.error {
         format!("Fehler: {}", err)
     } else if let Some(ref editor) = app.editor {
-        // Inhalt der Datei anzeigen
         let content = editor.content();
         if content.is_empty() {
             "Die Datei ist leer.\nBeginne mit der Bearbeitung im rechten Fenster.".to_string()
@@ -41,14 +52,14 @@ fn draw(app: &App, frame: &mut Frame) {
             content.to_string()
         }
     } else {
-        "Drücke 'n', um eine temporäre Datei zu erstellen\nund sie im rechten tmux-Fenster zu bearbeiten.\n\nDrücke 'q', um zu beenden.".to_string()
+        "Drücke 'n', um eine temporäre Datei zu erstellen\nund sie im Editor (rechts) zu bearbeiten.\n\nDrücke 'q', um zu beenden.".to_string()
     };
 
     let paragraph = Paragraph::new(text)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("ratatui + tmux + Editor (Live-Vorschau)"),
+                .title("ratatui + Multiplexer + Editor (Live-Vorschau)"),
         )
         .alignment(Alignment::Left)
         .wrap(ratatui::widgets::Wrap { trim: true });
@@ -56,7 +67,6 @@ fn draw(app: &App, frame: &mut Frame) {
     frame.render_widget(paragraph, frame.area());
 }
 
-/// Hauptschleife der TUI
 fn run_tui(app: &mut App) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = stdout();
@@ -67,40 +77,30 @@ fn run_tui(app: &mut App) -> Result<()> {
     while app.running {
         terminal.draw(|f| draw(app, f))?;
 
-        // Prüfen, ob sich der Inhalt der Datei geändert hat
         if let Some(editor) = &mut app.editor {
-            if let Some(new_content) = editor.check_changes() {
-                // Hier könnte man zusätzlich eine Benachrichtigung ausgeben,
-                // aber für die Anzeige reicht es, dass der Inhalt aktualisiert wurde.
-                // Die nächste draw() wird den neuen Inhalt anzeigen.
-                // Falls gewünscht, kann man einen kurzen Hinweis in die Statuszeile setzen.
-            }
+            if editor.check_changes().is_some() {}
         }
 
-        // Auf Tastendruck warten (mit Timeout, damit die Datei regelmäßig geprüft wird)
         if event::poll(Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     match key.code {
-                        KeyCode::Char('q') => {
-                            app.running = false;
-                        }
+                        KeyCode::Char('q') => app.running = false,
                         KeyCode::Char('n') => {
-                            // Nur starten, wenn noch kein Editor läuft und kein Fehler vorliegt
                             if app.editor.is_none() && app.error.is_none() {
                                 match EditorState::new(None) {
-                                    // None = temporäre Datei (benötigt Feature "tempfile")
                                     Ok(editor_state) => {
-                                        if let Err(e) = editor_state.launch(None) {
-                                            // None = Standard-Editor aus EDITOR-Umgebungsvariable oder vi
-                                            app.error = Some(e.to_string());
+                                        if let Some(mux) = &app.multiplexer {
+                                            if let Err(e) = mux.launch_editor(editor_state.path(), None) {
+                                                app.error = Some(e.to_string());
+                                            } else {
+                                                app.editor = Some(editor_state);
+                                            }
                                         } else {
-                                            app.editor = Some(editor_state);
+                                            app.error = Some("Kein Multiplexer aktiv – kann Editor nicht starten".to_string());
                                         }
                                     }
-                                    Err(e) => {
-                                        app.error = Some(e.to_string());
-                                    }
+                                    Err(e) => app.error = Some(e.to_string()),
                                 }
                             }
                         }
@@ -111,23 +111,30 @@ fn run_tui(app: &mut App) -> Result<()> {
         }
     }
 
-    // Terminal zurücksetzen
     disable_raw_mode()?;
     terminal.backend_mut().execute(LeaveAlternateScreen)?;
     Ok(())
 }
 
 fn main() -> Result<()> {
-    // 1. In tmux starten, falls nötig (und beenden, falls neue Sitzung erzeugt wurde)
-    if ensure_tmux()? {
+    let multiplexer: Option<Box<dyn Multiplexer>> = match MULTIPLEXER {
+        MultiplexerType::Tmux => Some(Box::new(split_editor::Tmux)),
+        MultiplexerType::Screen => Some(Box::new(split_editor::Screen)),
+        MultiplexerType::Byobu => Some(Box::new(split_editor::Byobu)),
+        MultiplexerType::Zellij => Some(Box::new(split_editor::Zellij)),
+    };
+
+    let mut app = App::new(multiplexer);
+
+    // Neue Sitzung starten, falls nötig
+    if let Ok(true) = app.ensure_session() {
         return Ok(());
     }
-
-    let mut app = App::new();
 
     if let Err(e) = run_tui(&mut app) {
         eprintln!("Fehler: {}", e);
         std::process::exit(1);
     }
+
     Ok(())
 }
